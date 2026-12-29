@@ -78,6 +78,7 @@ private:
   std::string m_SortedPluginListOutputPath;
   loot::LogLevel m_LogLevel;
   bool m_UpdateMasterlist;
+  bool m_MasterlistUpdated = false;
   mutable std::recursive_mutex mutex_;
   loot::GameSettings m_GameSettings;
   std::chrono::high_resolution_clock::time_point m_startTime;

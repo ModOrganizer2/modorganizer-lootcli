@@ -853,7 +853,9 @@ int LOOTWorker::run()
         error = downloadFile(masterlistSource, masterlistPath());
       }
 
-      if (!error.empty()) {
+      if (error.empty()) {
+        m_MasterlistUpdated = true;
+      } else {
         if (!fs::exists(masterlistPath())) {
           log(loot::LogLevel::error, "Error downloading masterlist: " + error);
           return 1;
@@ -948,7 +950,8 @@ LOOTWorker::createJsonReport(loot::GameInterface& game,
                                end - m_startTime)
                                .count()},
                   {"lootcliVersion", LOOTCLI_VERSION_STRING},
-                  {"lootVersion", QString::fromStdString(loot::GetLiblootVersion())}});
+                  {"lootVersion", QString::fromStdString(loot::GetLiblootVersion())},
+                  {"masterlistUpdated", m_MasterlistUpdated}});
 
   QJsonDocument doc(root);
   return doc.toJson(QJsonDocument::Indented).toStdString();

@@ -5,7 +5,6 @@
 #include "version.h"
 #include <codecvt>
 #include <fstream>
-#include <strsafe.h>
 #include <windows.h>
 #include <winhttp.h>
 
@@ -542,129 +541,193 @@ std::string LOOTWorker::migrateMasterlistSource(const std::string& source)
   return source;
 }
 
-DWORD LOOTWorker::GetFile(const WCHAR* szUrl,      // Full URL
-                          const CHAR* szFileName)  // Local file name
+namespace
 {
-  BYTE szTemp[25];
-  DWORD dwSize       = 0;
-  DWORD dwDownloaded = 0;
-  LPSTR pszOutBuffer;
-  BOOL bResults      = FALSE;
-  HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
-  FILE* pFile;
-  std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
 
-  URL_COMPONENTS urlComp;
-  DWORD dwUrlLen = 0;
+  struct WinHttpCloser
+  {
+    void operator()(HINTERNET h) const { WinHttpCloseHandle(h); }
+  };
 
-  DWORD result = ERROR_SUCCESS;
+  using WinHttpHandle = std::unique_ptr<void, WinHttpCloser>;
 
-  // Initialize the URL_COMPONENTS structure.
-  ZeroMemory(&urlComp, sizeof(urlComp));
-  urlComp.dwStructSize = sizeof(urlComp);
+  // the system message for the error, with its number
+  std::string errorMessage(DWORD e)
+  {
+    DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                  FORMAT_MESSAGE_IGNORE_INSERTS;
 
-  // Set required component lengths to non-zero
-  // so that they are cracked.
-  wchar_t szHostName[MAX_PATH]    = L"";
-  wchar_t szURLPath[MAX_PATH * 4] = L"";
-  urlComp.lpszHostName            = szHostName;
-  urlComp.lpszUrlPath             = szURLPath;
-  urlComp.dwSchemeLength          = (DWORD)-1;
-  urlComp.dwHostNameLength        = (DWORD)-1;
-  urlComp.dwUrlPathLength         = (DWORD)-1;
-  urlComp.dwExtraInfoLength       = (DWORD)-1;
-  if (WinHttpCrackUrl(szUrl, (DWORD)wcslen(szUrl), 0, &urlComp)) {
-    // Use WinHttpOpen to obtain a session handle.
-    hSession = WinHttpOpen(L"lootcli/1.5.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-
-    // Specify an HTTP server.
-    if (hSession)
-      hConnect = WinHttpConnect(hSession, szHostName, urlComp.nPort, 0);
-
-    // Create an HTTP request handle.
-    if (hConnect)
-      hRequest =
-          WinHttpOpenRequest(hConnect, L"GET", szURLPath, NULL, WINHTTP_NO_REFERER,
-                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-
-    // Send a request.
-    if (hRequest)
-      bResults = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-
-    // End the request.
-    if (bResults)
-      bResults = WinHttpReceiveResponse(hRequest, NULL);
-
-    // Keep checking for data until there is nothing left.
-    if (bResults) {
-      if (!(pFile = fopen(szFileName, "wb"))) {
-        log(loot::LogLevel::debug, "File open failure");
-        result = GetLastError();
+    // WinHTTP errors are not in the system table
+    HMODULE module = nullptr;
+    if (e >= WINHTTP_ERROR_BASE && e <= WINHTTP_ERROR_LAST) {
+      module = GetModuleHandleW(L"winhttp.dll");
+      if (module) {
+        flags |= FORMAT_MESSAGE_FROM_HMODULE;
       }
-      do {
-        // Check for available data.
-        dwSize = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) {
-          log(loot::LogLevel::debug, "No data");
-          result = GetLastError();
-          break;
-        }
-
-        // No more available data.
-        if (!dwSize) {
-          log(loot::LogLevel::debug, "No data");
-          result = GetLastError();
-          break;
-        }
-
-        // Allocate space for the buffer.
-        pszOutBuffer = new char[dwSize + 1];
-        if (!pszOutBuffer) {
-          log(loot::LogLevel::debug, "Bad buffer");
-          result = GetLastError();
-        }
-
-        // Read the Data.
-        ZeroMemory(pszOutBuffer, dwSize + 1);
-
-        if (!WinHttpReadData(hRequest, (LPVOID)pszOutBuffer, dwSize, &dwDownloaded)) {
-          log(loot::LogLevel::debug, "Read data failure");
-          result = GetLastError();
-        } else {
-          fwrite(pszOutBuffer, sizeof(char), dwSize, pFile);
-        }
-
-        // Free the memory allocated to the buffer.
-        delete[] pszOutBuffer;
-
-        // This condition should never be reached since WinHttpQueryDataAvailable
-        // reported that there are bits to read.
-        if (!dwDownloaded)
-          break;
-
-      } while (dwSize > 0);
-    } else {
-      log(loot::LogLevel::debug, "Response failure");
-      result = GetLastError();
     }
 
-    // Close any open handles.
-    if (hRequest)
-      WinHttpCloseHandle(hRequest);
-    if (hConnect)
-      WinHttpCloseHandle(hConnect);
-    if (hSession)
-      WinHttpCloseHandle(hSession);
-    fflush(pFile);
-    fclose(pFile);
-  } else {
-    log(loot::LogLevel::debug, "URL parse failure: " + converter.to_bytes(szUrl));
-    result = GetLastError();
+    wchar_t* buffer = nullptr;
+    const DWORD length =
+        FormatMessageW(flags, module, e, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                       reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+
+    std::wstring text;
+    if (length > 0 && buffer) {
+      text.assign(buffer, length);
+    }
+    if (buffer) {
+      LocalFree(buffer);
+    }
+
+    while (!text.empty() && iswspace(text.back())) {
+      text.pop_back();
+    }
+
+    std::string s = "error " + std::to_string(e);
+    if (!text.empty()) {
+      std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+      s += ", " + converter.to_bytes(text);
+    }
+
+    return s;
   }
-  return result;
-}
+
+  // downloads the url to the file, which is only replaced by a complete download;
+  // returns why it failed, or an empty string
+  std::string downloadFile(const std::wstring& url, const fs::path& file)
+  {
+    // with null pointers and these lengths, the components point into url
+    URL_COMPONENTS components{};
+    components.dwStructSize      = sizeof(components);
+    components.dwHostNameLength  = static_cast<DWORD>(-1);
+    components.dwUrlPathLength   = static_cast<DWORD>(-1);
+    components.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components)) {
+      return "invalid URL, " + errorMessage(GetLastError());
+    }
+
+    const std::wstring host(components.lpszHostName, components.dwHostNameLength);
+    const std::wstring path(components.lpszUrlPath,
+                            components.dwUrlPathLength + components.dwExtraInfoLength);
+
+    const WinHttpHandle session(WinHttpOpen(
+        L"lootcli/" LOOTCLI_VERSION_STRING, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) {
+      return "could not start WinHTTP, " + errorMessage(GetLastError());
+    }
+
+    const WinHttpHandle connection(
+        WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
+    if (!connection) {
+      return "could not connect, " + errorMessage(GetLastError());
+    }
+
+    const DWORD secure =
+        components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    const WinHttpHandle request(
+        WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr,
+                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure));
+    if (!request) {
+      return "could not create the request, " + errorMessage(GetLastError());
+    }
+
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+      return "the request failed, " + errorMessage(GetLastError());
+    }
+
+    DWORD status     = 0;
+    DWORD statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(),
+                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                             WINHTTP_NO_HEADER_INDEX)) {
+      return "could not read the response, " + errorMessage(GetLastError());
+    }
+
+    // an error page must not replace the file
+    if (status != HTTP_STATUS_OK) {
+      return "the server answered with HTTP status " + std::to_string(status);
+    }
+
+    // not every response has the length
+    DWORD expected       = 0;
+    DWORD expectedSize   = sizeof(expected);
+    const bool hasLength = WinHttpQueryHeaders(
+        request.get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &expected, &expectedSize,
+        WINHTTP_NO_HEADER_INDEX);
+
+    // download next to the file first, so a failed download keeps the old one
+    auto partial = file;
+    partial += ".download";
+
+    std::uint64_t total = 0;
+    std::string error;
+
+    {
+      std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+      if (!out) {
+        return "could not create " + partial.string();
+      }
+
+      std::vector<char> buffer(64 * 1024);
+      for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(request.get(), buffer.data(),
+                             static_cast<DWORD>(buffer.size()), &read)) {
+          error = "the download was interrupted, " + errorMessage(GetLastError());
+          break;
+        }
+
+        if (read == 0) {
+          break;
+        }
+
+        out.write(buffer.data(), read);
+        if (!out) {
+          error = "could not write to " + partial.string();
+          break;
+        }
+
+        total += read;
+      }
+
+      out.close();
+      if (error.empty() && !out) {
+        error = "could not write to " + partial.string();
+      }
+    }
+
+    // WinHTTP doesn't report an error when the server closes the connection too early
+    if (error.empty() && hasLength && total != expected) {
+      error = "the download was interrupted after " + std::to_string(total) + " of " +
+              std::to_string(expected) + " bytes";
+    }
+
+    if (error.empty() && total == 0) {
+      error = "the server sent an empty file";
+    }
+
+    if (error.empty() &&
+        !MoveFileExW(partial.c_str(), file.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      error =
+          "could not replace " + file.string() + ", " + errorMessage(GetLastError());
+    }
+
+    if (!error.empty()) {
+      std::error_code ec;
+      fs::remove(partial, ec);
+    }
+
+    return error;
+  }
+
+}  // namespace
 
 std::string escape(const std::string& s)
 {
@@ -773,31 +836,9 @@ int LOOTWorker::run()
       log(loot::LogLevel::info, "Downloading latest masterlist file from " +
                                     m_GameSettings.MasterlistSource() + " to " +
                                     masterlistPath().string());
-      DWORD result =
-          GetFile(masterlistSource.c_str(), masterlistPath().string().c_str());
-      if (result != ERROR_SUCCESS) {
-        LPVOID lpMsgBuf;
-        LPVOID lpDisplayBuf;
-        LPCWSTR lpszFunction = TEXT("GetFile");
-        DWORD dw             = result;
-
-        FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                          FORMAT_MESSAGE_IGNORE_INSERTS,
-                      NULL, dw, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                      (LPTSTR)&lpMsgBuf, 0, NULL);
-
-        lpDisplayBuf =
-            (LPVOID)LocalAlloc(LMEM_ZEROINIT, (lstrlen((LPCTSTR)lpMsgBuf) +
-                                               lstrlen((LPCTSTR)lpszFunction) + 40) *
-                                                  sizeof(TCHAR));
-        StringCchPrintf((LPTSTR)lpDisplayBuf, LocalSize(lpDisplayBuf) / sizeof(TCHAR),
-                        TEXT("%s failed with error %d: %s"), lpszFunction, dw,
-                        lpMsgBuf);
-
-        std::wstring errorMessage = (LPTSTR)lpDisplayBuf;
-
-        log(loot::LogLevel::error,
-            "Error downloading masterlist: " + converter.to_bytes(errorMessage));
+      const auto error = downloadFile(masterlistSource, masterlistPath());
+      if (!error.empty()) {
+        log(loot::LogLevel::error, "Error downloading masterlist: " + error);
         return 1;
       }
     }

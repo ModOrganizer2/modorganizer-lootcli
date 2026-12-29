@@ -618,6 +618,13 @@ namespace
       return "could not start WinHTTP, " + errorMessage(GetLastError());
     }
 
+    // by default, an unreachable server blocks for about 20 seconds per address, and
+    // GitHub has four; the receive timeout is for each read, so a slow download still
+    // works
+    if (!WinHttpSetTimeouts(session.get(), 10'000, 10'000, 10'000, 30'000)) {
+      return "could not set the timeouts, " + errorMessage(GetLastError());
+    }
+
     const WinHttpHandle connection(
         WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
     if (!connection) {

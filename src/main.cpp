@@ -89,7 +89,8 @@ int wWinMain(HINSTANCE, HINSTANCE, LPTSTR, int)
 
     return worker.run();
   } catch (const std::exception& e) {
-    std::cerr << "Error: " << e.what();
+    // Mod Organizer reads only stdout
+    std::cout << "[error] " << e.what() << "\n";
     return 1;
   }
 }

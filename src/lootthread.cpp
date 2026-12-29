@@ -611,8 +611,9 @@ namespace
     const std::wstring path(components.lpszUrlPath,
                             components.dwUrlPathLength + components.dwExtraInfoLength);
 
+    // the automatic proxy uses the proxy settings of Windows
     const WinHttpHandle session(WinHttpOpen(
-        L"lootcli/" LOOTCLI_VERSION_STRING, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        L"lootcli/" LOOTCLI_VERSION_STRING, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
       return "could not start WinHTTP, " + errorMessage(GetLastError());

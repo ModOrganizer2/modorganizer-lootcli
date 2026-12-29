@@ -1072,7 +1072,22 @@ void LOOTWorker::log(loot::LogLevel level, const std::string_view message) const
   const auto ll        = fromLootLogLevel(level);
   const auto levelName = logLevelToString(ll);
 
-  std::cout << "[" << levelName << "] " << message << "\n";
+  // Mod Organizer reads the output line by line, each line needs the level
+  std::size_t start = 0;
+  while (start < message.size()) {
+    auto end = message.find_first_of("\r\n", start);
+    if (end == std::string_view::npos) {
+      end = message.size();
+    }
+
+    if (end > start) {
+      std::cout << "[" << levelName << "] " << message.substr(start, end - start)
+                << "\n";
+    }
+
+    start = end + 1;
+  }
+
   std::cout.flush();
 }
 

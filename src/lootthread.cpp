@@ -759,7 +759,7 @@ int LOOTWorker::run()
       if (!m_UpdateMasterlist) {
         log(loot::LogLevel::error,
             "Masterlist not found at: " + masterlistPath().string());
-        return FALSE;
+        return 1;
       }
       fs::create_directories(masterlistPath().parent_path());
     }
@@ -798,7 +798,7 @@ int LOOTWorker::run()
 
         log(loot::LogLevel::error,
             "Error downloading masterlist: " + converter.to_bytes(errorMessage));
-        return FALSE;
+        return 1;
       }
     }
 

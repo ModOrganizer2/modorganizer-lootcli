@@ -844,10 +844,24 @@ int LOOTWorker::run()
       log(loot::LogLevel::info, "Downloading latest masterlist file from " +
                                     m_GameSettings.MasterlistSource() + " to " +
                                     masterlistPath().string());
-      const auto error = downloadFile(masterlistSource, masterlistPath());
+      auto error = downloadFile(masterlistSource, masterlistPath());
       if (!error.empty()) {
-        log(loot::LogLevel::error, "Error downloading masterlist: " + error);
-        return 1;
+        // GitHub is sometimes unavailable for a moment
+        log(loot::LogLevel::info,
+            "Could not download the masterlist, trying again: " + error);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        error = downloadFile(masterlistSource, masterlistPath());
+      }
+
+      if (!error.empty()) {
+        if (!fs::exists(masterlistPath())) {
+          log(loot::LogLevel::error, "Error downloading masterlist: " + error);
+          return 1;
+        }
+
+        log(loot::LogLevel::warning,
+            "Could not update the masterlist, using the one downloaded before: " +
+                error);
       }
     }
 

@@ -16,6 +16,9 @@ namespace lootcli
 loot::LogLevel toLootLogLevel(lootcli::LogLevels level);
 lootcli::LogLevels fromLootLogLevel(loot::LogLevel level);
 
+// writes the message to stdout, with the level in front of every line
+void writeLog(lootcli::LogLevels level, std::string_view message);
+
 class LOOTWorker
 {
 public:

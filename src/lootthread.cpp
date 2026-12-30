@@ -3,7 +3,6 @@
 #include "lootthread.h"
 #include "game_settings.h"
 #include "version.h"
-#include <codecvt>
 #include <fstream>
 #include <windows.h>
 #include <winhttp.h>
@@ -254,16 +253,13 @@ void LOOTWorker::getSettings(const fs::path& file)
           }
 
           auto source = gameTable["masterlistSource"].value<std::string>();
+          if (!source) {
+            auto url    = gameTable["repo"].value<std::string>();
+            auto branch = gameTable["branch"].value<std::string>();
+            source      = migrateMasterlistRepoSettings(*url, *branch);
+          }
           if (source) {
             newSettings.SetMasterlistSource(migrateMasterlistSource(*source));
-          } else {
-            auto url            = gameTable["repo"].value<std::string>();
-            auto branch         = gameTable["branch"].value<std::string>();
-            auto migratedSource = migrateMasterlistRepoSettings(*url, *branch);
-            if (migratedSource.has_value()) {
-              newSettings.SetMasterlistSource(
-                  migrateMasterlistSource(migratedSource.value()));
-            }
           }
 
           auto path = gameTable["path"].value<std::string>();
@@ -507,26 +503,24 @@ std::string LOOTWorker::migrateMasterlistSource(const std::string& source)
 
   // the repositories of the VR games are archived, LOOT now uses the masterlists of the
   // base games for them
-  static const std::map<std::string, std::string> archivedRepos = {
-      {"skyrimvr", "skyrimse"}, {"fallout4vr", "fallout4"}};
+  static const std::map<std::string, loot::GameId> archivedRepos = {
+      {"skyrimvr", loot::GameId::tes5vr}, {"fallout4vr", loot::GameId::fo4vr}};
+
+  auto branches = oldDefaultBranches;
+  branches.insert(loot::DEFAULT_MASTERLIST_BRANCH);
 
   for (const auto& repo : officialMasterlistRepos) {
-    const auto archived = archivedRepos.find(repo);
-
-    auto branches = oldDefaultBranches;
-    if (archived != archivedRepos.end()) {
-      // the current branch does not exist in these repositories
-      branches.insert(loot::DEFAULT_MASTERLIST_BRANCH);
-    }
+    const auto archived  = archivedRepos.find(repo);
+    const auto newSource = archived != archivedRepos.end()
+                               ? loot::GetDefaultMasterlistUrl(archived->second)
+                               : loot::GetDefaultMasterlistUrl(repo);
 
     for (const auto& branch : branches) {
       const auto url = "https://raw.githubusercontent.com/loot/" + repo + "/" + branch +
                        "/masterlist.yaml";
 
-      if (source == url) {
-        const auto newSource = loot::GetDefaultMasterlistUrl(
-            archived != archivedRepos.end() ? archived->second : repo);
-
+      // the current branch is only migrated for the archived repositories
+      if (source == url && source != newSource) {
         log(loot::LogLevel::info,
             "Migrating masterlist source from " + source + " to " + newSource);
 
@@ -568,22 +562,13 @@ namespace
         FormatMessageW(flags, module, e, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
                        reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
 
-    std::wstring text;
-    if (length > 0 && buffer) {
-      text.assign(buffer, length);
-    }
-    if (buffer) {
-      LocalFree(buffer);
-    }
-
-    while (!text.empty() && iswspace(text.back())) {
-      text.pop_back();
-    }
+    // system messages end with a line break
+    const auto text = QString::fromWCharArray(buffer, length).trimmed();
+    LocalFree(buffer);
 
     std::string s = "error " + std::to_string(e);
-    if (!text.empty()) {
-      std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
-      s += ", " + converter.to_bytes(text);
+    if (!text.isEmpty()) {
+      s += ", " + text.toStdString();
     }
 
     return s;
@@ -694,60 +679,45 @@ namespace
         WINHTTP_HEADER_NAME_BY_INDEX, &expected, &expectedSize,
         WINHTTP_NO_HEADER_INDEX);
 
-    // download next to the file first, so a failed download keeps the old one
+    std::string content;
+    std::vector<char> buffer(64 * 1024);
+    DWORD read = 0;
+    do {
+      if (!WinHttpReadData(request.get(), buffer.data(),
+                           static_cast<DWORD>(buffer.size()), &read)) {
+        return "the download was interrupted, " + errorMessage(GetLastError());
+      }
+
+      content.append(buffer.data(), read);
+    } while (read > 0);
+
+    // WinHTTP doesn't report an error when the server closes the connection too early
+    if (hasLength && content.size() != expected) {
+      return "the download was interrupted after " + std::to_string(content.size()) +
+             " of " + std::to_string(expected) + " bytes";
+    }
+
+    if (content.empty()) {
+      return "the server sent an empty file";
+    }
+
+    // write next to the file first, so a failed write keeps the old one
     auto partial = file;
     partial += ".download";
 
-    std::uint64_t total = 0;
+    std::ofstream out(partial, std::ios::binary);
+    if (!out) {
+      return "could not create " + partial.string();
+    }
+
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+
     std::string error;
-
-    {
-      std::ofstream out(partial, std::ios::binary | std::ios::trunc);
-      if (!out) {
-        return "could not create " + partial.string();
-      }
-
-      std::vector<char> buffer(64 * 1024);
-      for (;;) {
-        DWORD read = 0;
-        if (!WinHttpReadData(request.get(), buffer.data(),
-                             static_cast<DWORD>(buffer.size()), &read)) {
-          error = "the download was interrupted, " + errorMessage(GetLastError());
-          break;
-        }
-
-        if (read == 0) {
-          break;
-        }
-
-        out.write(buffer.data(), read);
-        if (!out) {
-          error = "could not write to " + partial.string();
-          break;
-        }
-
-        total += read;
-      }
-
-      out.close();
-      if (error.empty() && !out) {
-        error = "could not write to " + partial.string();
-      }
-    }
-
-    // WinHTTP doesn't report an error when the server closes the connection too early
-    if (error.empty() && hasLength && total != expected) {
-      error = "the download was interrupted after " + std::to_string(total) + " of " +
-              std::to_string(expected) + " bytes";
-    }
-
-    if (error.empty() && total == 0) {
-      error = "the server sent an empty file";
-    }
-
-    if (error.empty() &&
-        !MoveFileExW(partial.c_str(), file.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!out) {
+      error = "could not write to " + partial.string();
+    } else if (!MoveFileExW(partial.c_str(), file.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
       error =
           "could not replace " + file.string() + ", " + errorMessage(GetLastError());
     }
@@ -862,9 +832,8 @@ int LOOTWorker::run()
 
     if (m_UpdateMasterlist) {
       progress(Progress::UpdatingMasterlist);
-      std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
-      std::wstring masterlistSource =
-          converter.from_bytes(m_GameSettings.MasterlistSource());
+      const auto masterlistSource =
+          QString::fromStdString(m_GameSettings.MasterlistSource()).toStdWString();
 
       log(loot::LogLevel::info, "Downloading latest masterlist file from " +
                                     m_GameSettings.MasterlistSource() + " to " +
@@ -880,15 +849,13 @@ int LOOTWorker::run()
 
       if (error.empty()) {
         m_MasterlistUpdated = true;
-      } else {
-        if (!hasPluginMetadata(masterlistPath())) {
-          log(loot::LogLevel::error, "Error downloading masterlist: " + error);
-          return 1;
-        }
-
+      } else if (hasPluginMetadata(masterlistPath())) {
         log(loot::LogLevel::warning,
             "Could not update the masterlist, using the one downloaded before: " +
                 error);
+      } else {
+        log(loot::LogLevel::error, "Error downloading masterlist: " + error);
+        return 1;
       }
     }
 
@@ -1160,23 +1127,19 @@ void LOOTWorker::log(loot::LogLevel level, const std::string_view message) const
     return;
   }
 
-  const auto ll        = fromLootLogLevel(level);
-  const auto levelName = logLevelToString(ll);
+  writeLog(fromLootLogLevel(level), message);
+}
+
+void writeLog(lootcli::LogLevels level, std::string_view message)
+{
+  const auto levelName = logLevelToString(level);
 
   // Mod Organizer reads the output line by line, each line needs the level
-  std::size_t start = 0;
-  while (start < message.size()) {
-    auto end = message.find_first_of("\r\n", start);
-    if (end == std::string_view::npos) {
-      end = message.size();
-    }
-
-    if (end > start) {
-      std::cout << "[" << levelName << "] " << message.substr(start, end - start)
-                << "\n";
-    }
-
-    start = end + 1;
+  auto start = message.find_first_not_of("\r\n");
+  while (start != std::string_view::npos) {
+    const auto end = message.find_first_of("\r\n", start);
+    std::cout << "[" << levelName << "] " << message.substr(start, end - start) << "\n";
+    start = message.find_first_not_of("\r\n", end);
   }
 
   std::cout.flush();

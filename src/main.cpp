@@ -90,7 +90,7 @@ int wWinMain(HINSTANCE, HINSTANCE, LPTSTR, int)
     return worker.run();
   } catch (const std::exception& e) {
     // Mod Organizer reads only stdout
-    std::cout << "[error] " << e.what() << "\n";
+    lootcli::writeLog(lootcli::LogLevels::Error, e.what());
     return 1;
   }
 }

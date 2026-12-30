@@ -49,8 +49,7 @@ private:
   bool isLocalPath(const std::string& location, const std::string& filename);
   bool isBranchCheckedOut(const std::filesystem::path& localGitRepo,
                           const std::string& branch);
-  std::optional<std::string> migrateMasterlistRepoSettings(loot::GameId gameType,
-                                                           std::string url,
+  std::optional<std::string> migrateMasterlistRepoSettings(std::string url,
                                                            std::string branch);
   std::string migrateMasterlistSource(const std::string& source);
 

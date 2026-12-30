@@ -257,12 +257,12 @@ void LOOTWorker::getSettings(const fs::path& file)
           if (source) {
             newSettings.SetMasterlistSource(migrateMasterlistSource(*source));
           } else {
-            auto url    = gameTable["repo"].value<std::string>();
-            auto branch = gameTable["branch"].value<std::string>();
-            auto migratedSource =
-                migrateMasterlistRepoSettings(newSettings.Id(), *url, *branch);
+            auto url            = gameTable["repo"].value<std::string>();
+            auto branch         = gameTable["branch"].value<std::string>();
+            auto migratedSource = migrateMasterlistRepoSettings(*url, *branch);
             if (migratedSource.has_value()) {
-              newSettings.SetMasterlistSource(migratedSource.value());
+              newSettings.SetMasterlistSource(
+                  migrateMasterlistSource(migratedSource.value()));
             }
           }
 
@@ -453,9 +453,8 @@ bool LOOTWorker::isBranchCheckedOut(const std::filesystem::path& localGitRepo,
   return line == "ref: refs/heads/" + branch;
 }
 
-std::optional<std::string>
-LOOTWorker::migrateMasterlistRepoSettings(loot::GameId GameId, std::string url,
-                                          std::string branch)
+std::optional<std::string> LOOTWorker::migrateMasterlistRepoSettings(std::string url,
+                                                                     std::string branch)
 {
 
   if (oldDefaultBranches.count(branch) == 1) {
@@ -463,22 +462,6 @@ LOOTWorker::migrateMasterlistRepoSettings(loot::GameId GameId, std::string url,
     log(loot::LogLevel::info, "Updating masterlist repository branch from " + branch +
                                   " to " + loot::DEFAULT_MASTERLIST_BRANCH);
     branch = loot::DEFAULT_MASTERLIST_BRANCH;
-  }
-
-  if (GameId == loot::GameId::tes5vr && url == "https://github.com/loot/skyrimse.git") {
-    // Switch to the VR-specific repository (introduced for LOOT v0.17.0).
-    auto newUrl = "https://github.com/loot/skyrimvr.git";
-    log(loot::LogLevel::info,
-        "Updating masterlist repository URL from" + url + " to " + newUrl);
-    url = newUrl;
-  }
-
-  if (GameId == loot::GameId::fo4vr && url == "https://github.com/loot/fallout4.git") {
-    // Switch to the VR-specific repository (introduced for LOOT v0.17.0).
-    auto newUrl = "https://github.com/loot/fallout4vr.git";
-    log(loot::LogLevel::info,
-        "Updating masterlist repository URL from " + url + " to " + newUrl);
-    url = newUrl;
   }
 
   auto filename = "masterlist.yaml";
@@ -522,13 +505,27 @@ std::string LOOTWorker::migrateMasterlistSource(const std::string& source)
       "skyrimvr",   "fallout3", "falloutnv", "fallout4",
       "fallout4vr", "enderal",  "starfield", "oblivion-remastered"};
 
+  // the repositories of the VR games are archived, LOOT now uses the masterlists of the
+  // base games for them
+  static const std::map<std::string, std::string> archivedRepos = {
+      {"skyrimvr", "skyrimse"}, {"fallout4vr", "fallout4"}};
+
   for (const auto& repo : officialMasterlistRepos) {
-    for (const auto& branch : oldDefaultBranches) {
+    const auto archived = archivedRepos.find(repo);
+
+    auto branches = oldDefaultBranches;
+    if (archived != archivedRepos.end()) {
+      // the current branch does not exist in these repositories
+      branches.insert(loot::DEFAULT_MASTERLIST_BRANCH);
+    }
+
+    for (const auto& branch : branches) {
       const auto url = "https://raw.githubusercontent.com/loot/" + repo + "/" + branch +
                        "/masterlist.yaml";
 
       if (source == url) {
-        const auto newSource = loot::GetDefaultMasterlistUrl(repo);
+        const auto newSource = loot::GetDefaultMasterlistUrl(
+            archived != archivedRepos.end() ? archived->second : repo);
 
         log(loot::LogLevel::info,
             "Migrating masterlist source from " + source + " to " + newSource);

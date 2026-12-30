@@ -16,6 +16,9 @@ namespace lootcli
 loot::LogLevel toLootLogLevel(lootcli::LogLevels level);
 lootcli::LogLevels fromLootLogLevel(loot::LogLevel level);
 
+// writes the message to stdout, with the level in front of every line
+void writeLog(lootcli::LogLevels level, std::string_view message);
+
 class LOOTWorker
 {
 public:
@@ -39,7 +42,6 @@ private:
   void progress(Progress p);
   void log(loot::LogLevel level, const std::string_view message) const;
 
-  DWORD GetFile(const WCHAR* szUrl, const CHAR* szFileName);
   void getSettings(const std::filesystem::path& file);
   std::string getOldDefaultRepoUrl(loot::GameId gameType);
   std::optional<std::string> GetLocalFolder(const toml::table& table);
@@ -50,8 +52,7 @@ private:
   bool isLocalPath(const std::string& location, const std::string& filename);
   bool isBranchCheckedOut(const std::filesystem::path& localGitRepo,
                           const std::string& branch);
-  std::optional<std::string> migrateMasterlistRepoSettings(loot::GameId gameType,
-                                                           std::string url,
+  std::optional<std::string> migrateMasterlistRepoSettings(std::string url,
                                                            std::string branch);
   std::string migrateMasterlistSource(const std::string& source);
 
@@ -79,6 +80,7 @@ private:
   std::string m_SortedPluginListOutputPath;
   loot::LogLevel m_LogLevel;
   bool m_UpdateMasterlist;
+  bool m_MasterlistUpdated = false;
   mutable std::recursive_mutex mutex_;
   loot::GameSettings m_GameSettings;
   std::chrono::high_resolution_clock::time_point m_startTime;

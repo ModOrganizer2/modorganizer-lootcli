@@ -3,9 +3,7 @@
 #include "lootthread.h"
 #include "game_settings.h"
 #include "version.h"
-#include <codecvt>
 #include <fstream>
-#include <strsafe.h>
 #include <windows.h>
 #include <winhttp.h>
 
@@ -255,16 +253,13 @@ void LOOTWorker::getSettings(const fs::path& file)
           }
 
           auto source = gameTable["masterlistSource"].value<std::string>();
-          if (source) {
-            newSettings.SetMasterlistSource(migrateMasterlistSource(*source));
-          } else {
+          if (!source) {
             auto url    = gameTable["repo"].value<std::string>();
             auto branch = gameTable["branch"].value<std::string>();
-            auto migratedSource =
-                migrateMasterlistRepoSettings(newSettings.Id(), *url, *branch);
-            if (migratedSource.has_value()) {
-              newSettings.SetMasterlistSource(migratedSource.value());
-            }
+            source      = migrateMasterlistRepoSettings(*url, *branch);
+          }
+          if (source) {
+            newSettings.SetMasterlistSource(migrateMasterlistSource(*source));
           }
 
           auto path = gameTable["path"].value<std::string>();
@@ -454,9 +449,8 @@ bool LOOTWorker::isBranchCheckedOut(const std::filesystem::path& localGitRepo,
   return line == "ref: refs/heads/" + branch;
 }
 
-std::optional<std::string>
-LOOTWorker::migrateMasterlistRepoSettings(loot::GameId GameId, std::string url,
-                                          std::string branch)
+std::optional<std::string> LOOTWorker::migrateMasterlistRepoSettings(std::string url,
+                                                                     std::string branch)
 {
 
   if (oldDefaultBranches.count(branch) == 1) {
@@ -464,22 +458,6 @@ LOOTWorker::migrateMasterlistRepoSettings(loot::GameId GameId, std::string url,
     log(loot::LogLevel::info, "Updating masterlist repository branch from " + branch +
                                   " to " + loot::DEFAULT_MASTERLIST_BRANCH);
     branch = loot::DEFAULT_MASTERLIST_BRANCH;
-  }
-
-  if (GameId == loot::GameId::tes5vr && url == "https://github.com/loot/skyrimse.git") {
-    // Switch to the VR-specific repository (introduced for LOOT v0.17.0).
-    auto newUrl = "https://github.com/loot/skyrimvr.git";
-    log(loot::LogLevel::info,
-        "Updating masterlist repository URL from" + url + " to " + newUrl);
-    url = newUrl;
-  }
-
-  if (GameId == loot::GameId::fo4vr && url == "https://github.com/loot/fallout4.git") {
-    // Switch to the VR-specific repository (introduced for LOOT v0.17.0).
-    auto newUrl = "https://github.com/loot/fallout4vr.git";
-    log(loot::LogLevel::info,
-        "Updating masterlist repository URL from " + url + " to " + newUrl);
-    url = newUrl;
   }
 
   auto filename = "masterlist.yaml";
@@ -523,14 +501,26 @@ std::string LOOTWorker::migrateMasterlistSource(const std::string& source)
       "skyrimvr",   "fallout3", "falloutnv", "fallout4",
       "fallout4vr", "enderal",  "starfield", "oblivion-remastered"};
 
+  // the repositories of the VR games are archived, LOOT now uses the masterlists of the
+  // base games for them
+  static const std::map<std::string, loot::GameId> archivedRepos = {
+      {"skyrimvr", loot::GameId::tes5vr}, {"fallout4vr", loot::GameId::fo4vr}};
+
+  auto branches = oldDefaultBranches;
+  branches.insert(loot::DEFAULT_MASTERLIST_BRANCH);
+
   for (const auto& repo : officialMasterlistRepos) {
-    for (const auto& branch : oldDefaultBranches) {
+    const auto archived  = archivedRepos.find(repo);
+    const auto newSource = archived != archivedRepos.end()
+                               ? loot::GetDefaultMasterlistUrl(archived->second)
+                               : loot::GetDefaultMasterlistUrl(repo);
+
+    for (const auto& branch : branches) {
       const auto url = "https://raw.githubusercontent.com/loot/" + repo + "/" + branch +
                        "/masterlist.yaml";
 
-      if (source == url) {
-        const auto newSource = loot::GetDefaultMasterlistUrl(repo);
-
+      // the current branch is only migrated for the archived repositories
+      if (source == url && source != newSource) {
         log(loot::LogLevel::info,
             "Migrating masterlist source from " + source + " to " + newSource);
 
@@ -542,129 +532,205 @@ std::string LOOTWorker::migrateMasterlistSource(const std::string& source)
   return source;
 }
 
-DWORD LOOTWorker::GetFile(const WCHAR* szUrl,      // Full URL
-                          const CHAR* szFileName)  // Local file name
+namespace
 {
-  BYTE szTemp[25];
-  DWORD dwSize       = 0;
-  DWORD dwDownloaded = 0;
-  LPSTR pszOutBuffer;
-  BOOL bResults      = FALSE;
-  HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
-  FILE* pFile;
-  std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
 
-  URL_COMPONENTS urlComp;
-  DWORD dwUrlLen = 0;
+  struct WinHttpCloser
+  {
+    void operator()(HINTERNET h) const { WinHttpCloseHandle(h); }
+  };
 
-  DWORD result = ERROR_SUCCESS;
+  using WinHttpHandle = std::unique_ptr<void, WinHttpCloser>;
 
-  // Initialize the URL_COMPONENTS structure.
-  ZeroMemory(&urlComp, sizeof(urlComp));
-  urlComp.dwStructSize = sizeof(urlComp);
+  // the system message for the error, with its number
+  std::string errorMessage(DWORD e)
+  {
+    DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                  FORMAT_MESSAGE_IGNORE_INSERTS;
 
-  // Set required component lengths to non-zero
-  // so that they are cracked.
-  wchar_t szHostName[MAX_PATH]    = L"";
-  wchar_t szURLPath[MAX_PATH * 4] = L"";
-  urlComp.lpszHostName            = szHostName;
-  urlComp.lpszUrlPath             = szURLPath;
-  urlComp.dwSchemeLength          = (DWORD)-1;
-  urlComp.dwHostNameLength        = (DWORD)-1;
-  urlComp.dwUrlPathLength         = (DWORD)-1;
-  urlComp.dwExtraInfoLength       = (DWORD)-1;
-  if (WinHttpCrackUrl(szUrl, (DWORD)wcslen(szUrl), 0, &urlComp)) {
-    // Use WinHttpOpen to obtain a session handle.
-    hSession = WinHttpOpen(L"lootcli/1.5.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-
-    // Specify an HTTP server.
-    if (hSession)
-      hConnect = WinHttpConnect(hSession, szHostName, urlComp.nPort, 0);
-
-    // Create an HTTP request handle.
-    if (hConnect)
-      hRequest =
-          WinHttpOpenRequest(hConnect, L"GET", szURLPath, NULL, WINHTTP_NO_REFERER,
-                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-
-    // Send a request.
-    if (hRequest)
-      bResults = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-
-    // End the request.
-    if (bResults)
-      bResults = WinHttpReceiveResponse(hRequest, NULL);
-
-    // Keep checking for data until there is nothing left.
-    if (bResults) {
-      if (!(pFile = fopen(szFileName, "wb"))) {
-        log(loot::LogLevel::debug, "File open failure");
-        result = GetLastError();
+    // WinHTTP errors are not in the system table
+    HMODULE module = nullptr;
+    if (e >= WINHTTP_ERROR_BASE && e <= WINHTTP_ERROR_LAST) {
+      module = GetModuleHandleW(L"winhttp.dll");
+      if (module) {
+        flags |= FORMAT_MESSAGE_FROM_HMODULE;
       }
-      do {
-        // Check for available data.
-        dwSize = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) {
-          log(loot::LogLevel::debug, "No data");
-          result = GetLastError();
-          break;
-        }
-
-        // No more available data.
-        if (!dwSize) {
-          log(loot::LogLevel::debug, "No data");
-          result = GetLastError();
-          break;
-        }
-
-        // Allocate space for the buffer.
-        pszOutBuffer = new char[dwSize + 1];
-        if (!pszOutBuffer) {
-          log(loot::LogLevel::debug, "Bad buffer");
-          result = GetLastError();
-        }
-
-        // Read the Data.
-        ZeroMemory(pszOutBuffer, dwSize + 1);
-
-        if (!WinHttpReadData(hRequest, (LPVOID)pszOutBuffer, dwSize, &dwDownloaded)) {
-          log(loot::LogLevel::debug, "Read data failure");
-          result = GetLastError();
-        } else {
-          fwrite(pszOutBuffer, sizeof(char), dwSize, pFile);
-        }
-
-        // Free the memory allocated to the buffer.
-        delete[] pszOutBuffer;
-
-        // This condition should never be reached since WinHttpQueryDataAvailable
-        // reported that there are bits to read.
-        if (!dwDownloaded)
-          break;
-
-      } while (dwSize > 0);
-    } else {
-      log(loot::LogLevel::debug, "Response failure");
-      result = GetLastError();
     }
 
-    // Close any open handles.
-    if (hRequest)
-      WinHttpCloseHandle(hRequest);
-    if (hConnect)
-      WinHttpCloseHandle(hConnect);
-    if (hSession)
-      WinHttpCloseHandle(hSession);
-    fflush(pFile);
-    fclose(pFile);
-  } else {
-    log(loot::LogLevel::debug, "URL parse failure: " + converter.to_bytes(szUrl));
-    result = GetLastError();
+    wchar_t* buffer = nullptr;
+    const DWORD length =
+        FormatMessageW(flags, module, e, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                       reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+
+    // system messages end with a line break
+    const auto text = QString::fromWCharArray(buffer, length).trimmed();
+    LocalFree(buffer);
+
+    std::string s = "error " + std::to_string(e);
+    if (!text.isEmpty()) {
+      s += ", " + text.toStdString();
+    }
+
+    return s;
   }
-  return result;
-}
+
+  bool isWine()
+  {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll && GetProcAddress(ntdll, "wine_get_version");
+  }
+
+  // whether the masterlist can be used for sorting; older versions of lootcli could
+  // replace it with an error page, and "404: Not Found" is valid YAML
+  bool hasPluginMetadata(const fs::path& masterlist)
+  {
+    std::ifstream in(masterlist);
+    std::string line;
+
+    while (std::getline(in, line)) {
+      if (line.starts_with("plugins:")) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // downloads the url to the file, which is only replaced by a complete download;
+  // returns why it failed, or an empty string
+  std::string downloadFile(const std::wstring& url, const fs::path& file)
+  {
+    // with null pointers and these lengths, the components point into url
+    URL_COMPONENTS components{};
+    components.dwStructSize      = sizeof(components);
+    components.dwHostNameLength  = static_cast<DWORD>(-1);
+    components.dwUrlPathLength   = static_cast<DWORD>(-1);
+    components.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components)) {
+      return "invalid URL, " + errorMessage(GetLastError());
+    }
+
+    const std::wstring host(components.lpszHostName, components.dwHostNameLength);
+    std::wstring path(components.lpszUrlPath,
+                      components.dwUrlPathLength + components.dwExtraInfoLength);
+
+    // the extra info is the query and the fragment, which is not for the server
+    path = path.substr(0, path.find(L'#'));
+
+    // the automatic proxy uses the proxy settings of Windows; Wine ignores it and would
+    // connect directly, its default proxy uses http_proxy
+    const DWORD proxy = isWine() ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+                                 : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    const WinHttpHandle session(WinHttpOpen(L"lootcli/" LOOTCLI_VERSION_STRING, proxy,
+                                            WINHTTP_NO_PROXY_NAME,
+                                            WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) {
+      return "could not start WinHTTP, " + errorMessage(GetLastError());
+    }
+
+    // by default, an unreachable server blocks for about 20 seconds per address, and
+    // GitHub has four; the receive timeout is for each read, so a slow download still
+    // works
+    if (!WinHttpSetTimeouts(session.get(), 10'000, 10'000, 10'000, 30'000)) {
+      return "could not set the timeouts, " + errorMessage(GetLastError());
+    }
+
+    const WinHttpHandle connection(
+        WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
+    if (!connection) {
+      return "could not connect, " + errorMessage(GetLastError());
+    }
+
+    const DWORD secure =
+        components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    const WinHttpHandle request(
+        WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr,
+                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure));
+    if (!request) {
+      return "could not create the request, " + errorMessage(GetLastError());
+    }
+
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+      return "the request failed, " + errorMessage(GetLastError());
+    }
+
+    DWORD status     = 0;
+    DWORD statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(),
+                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                             WINHTTP_NO_HEADER_INDEX)) {
+      return "could not read the response, " + errorMessage(GetLastError());
+    }
+
+    // an error page must not replace the file
+    if (status != HTTP_STATUS_OK) {
+      return "the server answered with HTTP status " + std::to_string(status);
+    }
+
+    // not every response has the length
+    DWORD expected       = 0;
+    DWORD expectedSize   = sizeof(expected);
+    const bool hasLength = WinHttpQueryHeaders(
+        request.get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &expected, &expectedSize,
+        WINHTTP_NO_HEADER_INDEX);
+
+    std::string content;
+    std::vector<char> buffer(64 * 1024);
+    DWORD read = 0;
+    do {
+      if (!WinHttpReadData(request.get(), buffer.data(),
+                           static_cast<DWORD>(buffer.size()), &read)) {
+        return "the download was interrupted, " + errorMessage(GetLastError());
+      }
+
+      content.append(buffer.data(), read);
+    } while (read > 0);
+
+    // WinHTTP doesn't report an error when the server closes the connection too early
+    if (hasLength && content.size() != expected) {
+      return "the download was interrupted after " + std::to_string(content.size()) +
+             " of " + std::to_string(expected) + " bytes";
+    }
+
+    if (content.empty()) {
+      return "the server sent an empty file";
+    }
+
+    // write next to the file first, so a failed write keeps the old one
+    auto partial = file;
+    partial += ".download";
+
+    std::ofstream out(partial, std::ios::binary);
+    if (!out) {
+      return "could not create " + partial.string();
+    }
+
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+
+    std::string error;
+    if (!out) {
+      error = "could not write to " + partial.string();
+    } else if (!MoveFileExW(partial.c_str(), file.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      error =
+          "could not replace " + file.string() + ", " + errorMessage(GetLastError());
+    }
+
+    if (!error.empty()) {
+      std::error_code ec;
+      fs::remove(partial, ec);
+    }
+
+    return error;
+  }
+
+}  // namespace
 
 std::string escape(const std::string& s)
 {
@@ -759,46 +825,37 @@ int LOOTWorker::run()
       if (!m_UpdateMasterlist) {
         log(loot::LogLevel::error,
             "Masterlist not found at: " + masterlistPath().string());
-        return FALSE;
+        return 1;
       }
       fs::create_directories(masterlistPath().parent_path());
     }
 
     if (m_UpdateMasterlist) {
       progress(Progress::UpdatingMasterlist);
-      std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
-      std::wstring masterlistSource =
-          converter.from_bytes(m_GameSettings.MasterlistSource());
+      const auto masterlistSource =
+          QString::fromStdString(m_GameSettings.MasterlistSource()).toStdWString();
 
       log(loot::LogLevel::info, "Downloading latest masterlist file from " +
                                     m_GameSettings.MasterlistSource() + " to " +
                                     masterlistPath().string());
-      DWORD result =
-          GetFile(masterlistSource.c_str(), masterlistPath().string().c_str());
-      if (result != ERROR_SUCCESS) {
-        LPVOID lpMsgBuf;
-        LPVOID lpDisplayBuf;
-        LPCWSTR lpszFunction = TEXT("GetFile");
-        DWORD dw             = result;
+      auto error = downloadFile(masterlistSource, masterlistPath());
+      if (!error.empty()) {
+        // GitHub is sometimes unavailable for a moment
+        log(loot::LogLevel::info,
+            "Could not download the masterlist, trying again: " + error);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        error = downloadFile(masterlistSource, masterlistPath());
+      }
 
-        FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                          FORMAT_MESSAGE_IGNORE_INSERTS,
-                      NULL, dw, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                      (LPTSTR)&lpMsgBuf, 0, NULL);
-
-        lpDisplayBuf =
-            (LPVOID)LocalAlloc(LMEM_ZEROINIT, (lstrlen((LPCTSTR)lpMsgBuf) +
-                                               lstrlen((LPCTSTR)lpszFunction) + 40) *
-                                                  sizeof(TCHAR));
-        StringCchPrintf((LPTSTR)lpDisplayBuf, LocalSize(lpDisplayBuf) / sizeof(TCHAR),
-                        TEXT("%s failed with error %d: %s"), lpszFunction, dw,
-                        lpMsgBuf);
-
-        std::wstring errorMessage = (LPTSTR)lpDisplayBuf;
-
-        log(loot::LogLevel::error,
-            "Error downloading masterlist: " + converter.to_bytes(errorMessage));
-        return FALSE;
+      if (error.empty()) {
+        m_MasterlistUpdated = true;
+      } else if (hasPluginMetadata(masterlistPath())) {
+        log(loot::LogLevel::warning,
+            "Could not update the masterlist, using the one downloaded before: " +
+                error);
+      } else {
+        log(loot::LogLevel::error, "Error downloading masterlist: " + error);
+        return 1;
       }
     }
 
@@ -885,7 +942,8 @@ LOOTWorker::createJsonReport(loot::GameInterface& game,
                                end - m_startTime)
                                .count()},
                   {"lootcliVersion", LOOTCLI_VERSION_STRING},
-                  {"lootVersion", QString::fromStdString(loot::GetLiblootVersion())}});
+                  {"lootVersion", QString::fromStdString(loot::GetLiblootVersion())},
+                  {"masterlistUpdated", m_MasterlistUpdated}});
 
   QJsonDocument doc(root);
   return doc.toJson(QJsonDocument::Indented).toStdString();
@@ -1069,10 +1127,21 @@ void LOOTWorker::log(loot::LogLevel level, const std::string_view message) const
     return;
   }
 
-  const auto ll        = fromLootLogLevel(level);
-  const auto levelName = logLevelToString(ll);
+  writeLog(fromLootLogLevel(level), message);
+}
 
-  std::cout << "[" << levelName << "] " << message << "\n";
+void writeLog(lootcli::LogLevels level, std::string_view message)
+{
+  const auto levelName = logLevelToString(level);
+
+  // Mod Organizer reads the output line by line, each line needs the level
+  auto start = message.find_first_not_of("\r\n");
+  while (start != std::string_view::npos) {
+    const auto end = message.find_first_of("\r\n", start);
+    std::cout << "[" << levelName << "] " << message.substr(start, end - start) << "\n";
+    start = message.find_first_not_of("\r\n", end);
+  }
+
   std::cout.flush();
 }
 

@@ -589,6 +589,22 @@ namespace
     return s;
   }
 
+  // whether the masterlist can be used for sorting; older versions of lootcli could
+  // replace it with an error page, and "404: Not Found" is valid YAML
+  bool hasPluginMetadata(const fs::path& masterlist)
+  {
+    std::ifstream in(masterlist);
+    std::string line;
+
+    while (std::getline(in, line)) {
+      if (line.starts_with("plugins:")) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   // downloads the url to the file, which is only replaced by a complete download;
   // returns why it failed, or an empty string
   std::string downloadFile(const std::wstring& url, const fs::path& file)
@@ -853,7 +869,7 @@ int LOOTWorker::run()
       if (error.empty()) {
         m_MasterlistUpdated = true;
       } else {
-        if (!fs::exists(masterlistPath())) {
+        if (!hasPluginMetadata(masterlistPath())) {
           log(loot::LogLevel::error, "Error downloading masterlist: " + error);
           return 1;
         }

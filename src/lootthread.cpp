@@ -589,6 +589,12 @@ namespace
     return s;
   }
 
+  bool isWine()
+  {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll && GetProcAddress(ntdll, "wine_get_version");
+  }
+
   // whether the masterlist can be used for sorting; older versions of lootcli could
   // replace it with an error page, and "404: Not Found" is valid YAML
   bool hasPluginMetadata(const fs::path& masterlist)
@@ -624,10 +630,13 @@ namespace
     const std::wstring path(components.lpszUrlPath,
                             components.dwUrlPathLength + components.dwExtraInfoLength);
 
-    // the automatic proxy uses the proxy settings of Windows
-    const WinHttpHandle session(WinHttpOpen(
-        L"lootcli/" LOOTCLI_VERSION_STRING, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    // the automatic proxy uses the proxy settings of Windows; Wine ignores it and would
+    // connect directly, its default proxy uses http_proxy
+    const DWORD proxy = isWine() ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+                                 : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    const WinHttpHandle session(WinHttpOpen(L"lootcli/" LOOTCLI_VERSION_STRING, proxy,
+                                            WINHTTP_NO_PROXY_NAME,
+                                            WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
       return "could not start WinHTTP, " + errorMessage(GetLastError());
     }

@@ -627,8 +627,11 @@ namespace
     }
 
     const std::wstring host(components.lpszHostName, components.dwHostNameLength);
-    const std::wstring path(components.lpszUrlPath,
-                            components.dwUrlPathLength + components.dwExtraInfoLength);
+    std::wstring path(components.lpszUrlPath,
+                      components.dwUrlPathLength + components.dwExtraInfoLength);
+
+    // the extra info is the query and the fragment, which is not for the server
+    path = path.substr(0, path.find(L'#'));
 
     // the automatic proxy uses the proxy settings of Windows; Wine ignores it and would
     // connect directly, its default proxy uses http_proxy
